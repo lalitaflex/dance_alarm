@@ -1,0 +1,928 @@
+Since you don't have your laptop right now, you can either save this complete code package to compile later in Android Studio, **or build the APK directly on your Android phone** using **AndroidIDE** (an open-source Android Studio alternative for Android) or **GitHub Actions** (push the files to a GitHub repo and let GitHub's cloud runners compile the `.apk` for free).
+
+Below is the **complete, finalized, copy-paste-ready project** with all anti-cheat features combined (Front Camera Pose Detection, Max Volume Lock, `BootReceiver`, `AlarmScheduler`, and Android 12–15 `AccessibilityService` Power Menu Blocker).
+
+---
+
+### Project File Map
+
+Create a new project in Android Studio / AndroidIDE with Package Name **`com.example.dancealarm`** and Minimum SDK **API 26 (Android 8.0)**. Place each file in its exact path below:
+
+1. `app/build.gradle.kts`
+2. `app/src/main/AndroidManifest.xml`
+3. `app/src/main/java/com/example/dancealarm/AlarmScheduler.kt`
+4. `app/src/main/java/com/example/dancealarm/AlarmReceiver.kt`
+5. `app/src/main/java/com/example/dancealarm/BootReceiver.kt`
+6. `app/src/main/java/com/example/dancealarm/AlarmGuardAccessibilityService.kt`
+7. `app/src/main/java/com/example/dancealarm/DanceAlarmActivity.kt`
+8. `app/src/main/java/com/example/dancealarm/MainActivity.kt`
+9. `app/src/main/res/layout/activity_main.xml`
+10. `app/src/main/res/layout/activity_dance_alarm.xml`
+11. `app/src/main/res/xml/accessibility_service_config.xml`
+12. `app/src/main/res/values/strings.xml`
+
+---
+
+### 1. `app/build.gradle.kts`
+
+Add CameraX and ML Kit Pose Detection inside your `dependencies { ... }` block:
+
+```kotlin
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+
+    // CameraX
+    val cameraxVersion = "1.3.4"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+
+    // Google ML Kit Pose Detection (100% Offline On-Device)
+    implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
+}
+
+```
+
+---
+
+### 2. `app/src/main/AndroidManifest.xml`
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.dancealarm">
+
+    <uses-feature android:name="android.hardware.camera.front" android:required="true" />
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="true"
+        android:label="Dance Alarm"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".DanceAlarmActivity"
+            android:exported="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="portrait" />
+
+        <receiver
+            android:name=".AlarmReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:directBootAware="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".AlarmGuardAccessibilityService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+</manifest>
+
+```
+
+---
+
+### 3. `AlarmScheduler.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import java.util.Calendar
+
+object AlarmScheduler {
+
+    private const val PREFS_NAME = "DanceAlarmPrefs"
+    private const val KEY_ACTIVE = "alarm_active"
+    private const val KEY_RINGING = "currently_ringing"
+    private const val KEY_HOUR = "alarm_hour"
+    private const val KEY_MINUTE = "alarm_minute"
+    private const val KEY_SONG_URI = "song_uri"
+
+    fun saveAndSchedule(context: Context, hour: Int, minute: Int, songUri: String?) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACTIVE, true)
+            .putInt(KEY_HOUR, hour)
+            .putInt(KEY_MINUTE, minute)
+            .putString(KEY_SONG_URI, songUri)
+            .apply()
+
+        scheduleAlarm(context, hour, minute, songUri)
+    }
+
+    fun setRingingState(context: Context, isRinging: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RINGING, isRinging)
+            .apply()
+    }
+
+    fun markCompleted(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACTIVE, false)
+            .putBoolean(KEY_RINGING, false)
+            .apply()
+    }
+
+    fun restoreIfActive(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val wasRinging = prefs.getBoolean(KEY_RINGING, false)
+        val songUri = prefs.getString(KEY_SONG_URI, null)
+
+        if (wasRinging) {
+            val alarmIntent = Intent(context, DanceAlarmActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra("ALARM_SONG_URI", songUri)
+            }
+            context.startActivity(alarmIntent)
+            return
+        }
+
+        if (!prefs.getBoolean(KEY_ACTIVE, false)) return
+
+        val hour = prefs.getInt(KEY_HOUR, 7)
+        val minute = prefs.getInt(KEY_MINUTE, 0)
+        scheduleAlarm(context, hour, minute, songUri)
+    }
+
+    fun getSavedState(context: Context): Triple<Boolean, Int, Int> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return Triple(
+            prefs.getBoolean(KEY_ACTIVE, false),
+            prefs.getInt(KEY_HOUR, 7),
+            prefs.getInt(KEY_MINUTE, 0)
+        )
+    }
+
+    private fun scheduleAlarm(context: Context, hour: Int, minute: Int, songUri: String?) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+        val calendar = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= System.currentTimeMillis()) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+
+        val intent = Intent(context, AlarmReceiver::class.java).apply {
+            putExtra("ALARM_SONG_URI", songUri)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            1001,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val alarmClockInfo = AlarmManager.AlarmClockInfo(calendar.timeInMillis, pendingIntent)
+        alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
+    }
+}
+
+```
+
+---
+
+### 4. `AlarmReceiver.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+class AlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val songUri = intent.getStringExtra("ALARM_SONG_URI")
+        val alarmIntent = Intent(context, DanceAlarmActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("ALARM_SONG_URI", songUri)
+        }
+        context.startActivity(alarmIntent)
+    }
+}
+
+```
+
+---
+
+### 5. `BootReceiver.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val validActions = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON"
+        )
+        if (intent.action in validActions) {
+            AlarmScheduler.restoreIfActive(context)
+        }
+    }
+}
+
+```
+
+---
+
+### 6. `AlarmGuardAccessibilityService.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.os.Build
+import android.view.accessibility.AccessibilityEvent
+
+class AlarmGuardAccessibilityService : AccessibilityService() {
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (event.packageName?.toString() != "com.android.systemui") return
+
+        val isRinging = getSharedPreferences("DanceAlarmPrefs", Context.MODE_PRIVATE)
+            .getBoolean("currently_ringing", false)
+
+        if (!isRinging) return
+
+        val className = event.className?.toString().orEmpty()
+        val isPowerOrSystemDialog =
+            className.contains("GlobalActions", ignoreCase = true) ||
+            className.contains("Power", ignoreCase = true) ||
+            className.contains("Dialog", ignoreCase = true) ||
+            className.contains("StatusBar", ignoreCase = true) ||
+            className.contains("Shade", ignoreCase = true)
+
+        if (isPowerOrSystemDialog) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            }
+        }
+    }
+
+    override fun onInterrupt() {}
+}
+
+```
+
+---
+
+### 7. `DanceAlarmActivity.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseLandmark
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import java.util.concurrent.Executors
+import kotlin.math.hypot
+
+class DanceAlarmActivity : AppCompatActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var statusText: TextView
+
+    private var mediaPlayer: MediaPlayer? = null
+    private lateinit var audioManager: AudioManager
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
+
+    private var danceProgress = 0f
+    private var lastPoints: Map<Int, Pair<Float, Float>> = emptyMap()
+    private var emergencyTapCount = 0
+
+    private val poseDetector by lazy {
+        val options = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+            .build()
+        PoseDetection.getClient(options)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
+            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
+
+        setContentView(R.layout.activity_dance_alarm)
+        hideSystemUI()
+        AlarmScheduler.setRingingState(this, true)
+
+        previewView = findViewById(R.id.previewView)
+        progressBar = findViewById(R.id.danceProgressBar)
+        statusText = findViewById(R.id.statusText)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                statusText.text = "Nice try! Start dancing to turn it off!"
+            }
+        })
+
+        // Emergency override: tap status text 15 times if sick/injured or dark room
+        statusText.setOnClickListener {
+            emergencyTapCount++
+            if (emergencyTapCount >= 15) dismissAlarm()
+        }
+
+        startLoudAlarm()
+        startFrontCamera()
+    }
+
+    private fun hideSystemUI() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            )
+        }
+    }
+
+    private fun startLoudAlarm() {
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+        audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+
+        val customUriString = intent.getStringExtra("ALARM_SONG_URI")
+        val alarmUri = if (!customUriString.isNullOrEmpty()) {
+            Uri.parse(customUriString)
+        } else {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        }
+
+        mediaPlayer = MediaPlayer().apply {
+            setDataSource(applicationContext, alarmUri)
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            isLooping = true
+            prepare()
+            start()
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && danceProgress < 100f) {
+            @Suppress("DEPRECATION")
+            sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+            hideSystemUI()
+        }
+    }
+
+    private fun startFrontCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+            val imageAnalyzer = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also {
+                    it.setAnalyzer(cameraExecutor) { imageProxy -> processCameraFrame(imageProxy) }
+                }
+            cameraProvider.unbindAll()
+            cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, preview, imageAnalyzer)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    @OptIn(ExperimentalGetImage::class)
+    private fun processCameraFrame(imageProxy: ImageProxy) {
+        val mediaImage = imageProxy.image ?: run {
+            imageProxy.close()
+            return
+        }
+        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        poseDetector.process(image)
+            .addOnSuccessListener { pose -> evaluateDanceMovement(pose) }
+            .addOnCompleteListener { imageProxy.close() }
+    }
+
+    private fun evaluateDanceMovement(pose: Pose) {
+        val trackedLandmarks = listOf(
+            PoseLandmark.LEFT_WRIST,
+            PoseLandmark.RIGHT_WRIST,
+            PoseLandmark.LEFT_ELBOW,
+            PoseLandmark.RIGHT_ELBOW,
+            PoseLandmark.LEFT_SHOULDER,
+            PoseLandmark.RIGHT_SHOULDER
+        )
+
+        val currentPoints = mutableMapOf<Int, Pair<Float, Float>>()
+        var totalMovement = 0f
+        var visibleJoints = 0
+
+        for (type in trackedLandmarks) {
+            val landmark = pose.getPoseLandmark(type)
+            if (landmark != null && landmark.inFrameLikelihood > 0.65f) {
+                visibleJoints++
+                val pos = Pair(landmark.position.x, landmark.position.y)
+                currentPoints[type] = pos
+                lastPoints[type]?.let { prev ->
+                    totalMovement += hypot(pos.first - prev.first, pos.second - prev.second)
+                }
+            }
+        }
+
+        lastPoints = currentPoints
+
+        runOnUiThread {
+            if (visibleJoints < 4) {
+                danceProgress = (danceProgress - 0.8f).coerceAtLeast(0f)
+                statusText.text = "Step back! Show your arms & shoulders!"
+            } else if (totalMovement > 95f) {
+                danceProgress = (danceProgress + 1.2f).coerceAtMost(100f)
+                statusText.text = "Keep dancing!! ${danceProgress.toInt()}%"
+            } else {
+                danceProgress = (danceProgress - 0.5f).coerceAtLeast(0f)
+                statusText.text = "Don't stop! Move your body! ${danceProgress.toInt()}%"
+            }
+
+            progressBar.progress = danceProgress.toInt()
+            if (danceProgress >= 100f) dismissAlarm()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (danceProgress < 100f) {
+            startActivity(intent)
+        }
+    }
+
+    private fun dismissAlarm() {
+        AlarmScheduler.markCompleted(this)
+        mediaPlayer?.stop()
+        mediaPlayer?.release()
+        mediaPlayer = null
+        finishAndRemoveTask()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+        poseDetector.close()
+    }
+}
+
+```
+
+---
+
+### 8. `MainActivity.kt`
+
+```kotlin
+package com.example.dancealarm
+
+import android.Manifest
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Button
+import android.widget.TextView
+import android.widget.TimePicker
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var timePicker: TimePicker
+    private lateinit var btnPickSong: Button
+    private lateinit var btnSetAlarm: Button
+    private lateinit var btnTestNow: Button
+    private lateinit var tvAlarmStatus: TextView
+
+    private var selectedSongUri: Uri? = null
+
+    private val requestCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(this, "Camera permission required!", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val pickAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            selectedSongUri = it
+            getSharedPreferences("DanceAlarmPrefs", MODE_PRIVATE)
+                .edit()
+                .putString("song_uri", it.toString())
+                .apply()
+            btnPickSong.text = "Song Selected ✓"
+            Toast.makeText(this, "Dance track saved!", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        timePicker = findViewById(R.id.timePicker)
+        btnPickSong = findViewById(R.id.btnPickSong)
+        btnSetAlarm = findViewById(R.id.btnSetAlarm)
+        btnTestNow = findViewById(R.id.btnTestNow)
+        tvAlarmStatus = findViewById(R.id.tvAlarmStatus)
+
+        val savedUri = getSharedPreferences("DanceAlarmPrefs", MODE_PRIVATE)
+            .getString("song_uri", null)
+        if (!savedUri.isNullOrEmpty()) {
+            selectedSongUri = Uri.parse(savedUri)
+            btnPickSong.text = "Song Selected ✓"
+        }
+
+        val (isActive, savedHour, savedMinute) = AlarmScheduler.getSavedState(this)
+        if (isActive) {
+            timePicker.hour = savedHour
+            timePicker.minute = savedMinute
+            val formattedTime = String.format("%02d:%02d", savedHour, savedMinute)
+            tvAlarmStatus.text = "Alarm locked in for $formattedTime!\nGet ready to dance."
+        }
+
+        checkAndRequestAllPermissions()
+
+        btnPickSong.setOnClickListener {
+            pickAudioLauncher.launch(arrayOf("audio/*"))
+        }
+
+        btnSetAlarm.setOnClickListener {
+            if (checkAndRequestAllPermissions()) {
+                AlarmScheduler.saveAndSchedule(
+                    context = this,
+                    hour = timePicker.hour,
+                    minute = timePicker.minute,
+                    songUri = selectedSongUri?.toString()
+                )
+                val formattedTime = String.format("%02d:%02d", timePicker.hour, timePicker.minute)
+                tvAlarmStatus.text = "Alarm locked in for $formattedTime!\nGet ready to dance."
+                Toast.makeText(this, "Alarm set for $formattedTime", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnTestNow.setOnClickListener {
+            if (checkAndRequestAllPermissions()) {
+                val intent = Intent(this, DanceAlarmActivity::class.java).apply {
+                    putExtra("ALARM_SONG_URI", selectedSongUri?.toString())
+                }
+                startActivity(intent)
+            }
+        }
+    }
+
+    private fun checkAndRequestAllPermissions(): Boolean {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestCameraPermission.launch(Manifest.permission.CAMERA)
+            return false
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Enable 'Display over other apps'", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return false
+        }
+
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+            Toast.makeText(this, "Allow 'Alarms & reminders'", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+            return false
+        }
+
+        if (!isAccessibilityServiceEnabled()) {
+            Toast.makeText(this, "Enable 'Dance Alarm' in Accessibility settings", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return false
+        }
+
+        return true
+    }
+
+    private fun isAccessibilityServiceEnabled(): Boolean {
+        val expectedService = "$packageName/${AlarmGuardAccessibilityService::class.java.canonicalName}"
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+
+        return enabledServices.split(':').any { it.equals(expectedService, ignoreCase = true) }
+    }
+}
+
+```
+
+---
+
+### 9. `res/layout/activity_main.xml`
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#121212"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Dance Alarm"
+        android:textColor="#FFFFFF"
+        android:textSize="28sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="No snooze. No off button. Just dance."
+        android:textColor="#AAAAAA"
+        android:textSize="14sp" />
+
+    <TimePicker
+        android:id="@+id/timePicker"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:timePickerMode="spinner" />
+
+    <Button
+        android:id="@+id/btnPickSong"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="16dp"
+        android:backgroundTint="#2C2C2C"
+        android:text="Pick Dance Song (Default Alarm)"
+        android:textColor="#FFFFFF" />
+
+    <Button
+        android:id="@+id/btnSetAlarm"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:layout_marginTop="16dp"
+        android:backgroundTint="#00E676"
+        android:text="Set Dance Alarm"
+        android:textColor="#000000"
+        android:textStyle="bold" />
+
+    <Button
+        android:id="@+id/btnTestNow"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="12dp"
+        android:backgroundTint="#FF5252"
+        android:text="Test Dance Screen Now"
+        android:textColor="#FFFFFF" />
+
+    <TextView
+        android:id="@+id/tvAlarmStatus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:gravity="center"
+        android:text="No alarm active"
+        android:textColor="#00E676"
+        android:textSize="15sp" />
+
+</LinearLayout>
+
+```
+
+---
+
+### 10. `res/layout/activity_dance_alarm.xml`
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <androidx.camera.view.PreviewView
+        android:id="@+id/previewView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#B3000000"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="WAKE UP &amp; DANCE!"
+            android:textColor="#FFFFFF"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <ProgressBar
+            android:id="@+id/danceProgressBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="28dp"
+            android:layout_marginTop="16dp"
+            android:max="100"
+            android:progress="0"
+            android:progressTint="#00E676" />
+    </LinearLayout>
+</FrameLayout>
+
+```
+
+---
+
+### 11. `res/xml/accessibility_service_config.xml`
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="50"
+    android:packageNames="com.android.systemui" />
+
+```
+
+---
+
+### 12. `res/values/strings.xml`
+
+```xml
+<resources>
+    <string name="app_name">Dance Alarm</string>
+    <string name="accessibility_service_description">Prevents dismissing or powering off the device while the Dance Alarm is actively ringing.</string>
+</resources>
+
+```
+
+---
+
+### Step-by-Step Guide (Building & Installing Without a Laptop)
+
+#### Step 1: Compile the APK on Your Phone
+
+1. Install **AndroidIDE** (available on GitHub Releases / F-Droid) on your Android phone, or upload these files to a **GitHub repository** from your mobile browser and run a standard Gradle build workflow (`./gradlew assembleDebug`) to download the compiled `app-debug.apk`.
+2. Send `app-debug.apk` to your girlfriend's phone and install it (allow *Install unknown apps* when prompted).
+
+#### Step 2: One-Time Setup on Her Phone (2 Minutes)
+
+1. **Unlock Restricted Settings (Android 13–15):**
+* Open phone **Settings → Apps → See all apps → Dance Alarm**.
+* Tap the **three-dot menu (`⋮`)** in the top-right → **Allow restricted settings** → enter PIN/fingerprint.
+
+
+2. **Grant App Permissions:**
+* Open **Dance Alarm** and follow the 4 prompts:
+1. **Camera:** Allow while using the app.
+2. **Display over other apps:** Toggle **ON** for Dance Alarm.
+3. **Alarms & reminders:** Toggle **ON**.
+4. **Accessibility:** Go to *Installed apps → Dance Alarm* → Toggle **ON**.
+
+
+
+
+3. **Prevent Battery Saver From Killing the Alarm:**
+* Go to **Settings → Apps → Dance Alarm → Battery** → Select **Unrestricted**.
+* *(If she uses Xiaomi, Redmi, Oppo, Vivo, or Realme)*: Also enable **Auto-start** in App Info.
+
+
+4. **Test Before Bed:**
+* Pick an upbeat song, tap **Test Dance Screen Now**, and verify that standing ~1.5 meters back in normal room light fills the green bar to 100%. (Remember: tapping the status text **15 times** acts as an emergency override if needed.)

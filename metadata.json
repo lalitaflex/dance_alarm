@@ -1,0 +1,6 @@
+{
+  "name": "Dance Alarm",
+  "description": "An anti-cheat alarm clock that requires dancing in front of the front camera using on-device pose detection to dismiss.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
